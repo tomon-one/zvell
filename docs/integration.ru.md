@@ -1,4 +1,4 @@
-[ZVELL](../README.ru.md) · [English](integration.md) · Русский
+[ZVELL](../README.ru.md) · [🇬🇧 English](integration.md) · 🇷🇺 Русский
 
 # Как подключить ZVELL к плееру на C
 

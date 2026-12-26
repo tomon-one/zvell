@@ -1,4 +1,4 @@
-[ZVELL](../README.md) · English · [Русский](integration.ru.md)
+[ZVELL](../README.md) · 🇬🇧 English · [🇷🇺 Русский](integration.ru.md)
 
 # Add ZVELL playback to a C player
 

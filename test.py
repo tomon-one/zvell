@@ -96,6 +96,12 @@ def roundtrip(d, bits, rate, samples, *, expect_cross=False):
     assert original[18:26] == result[18:26]  # rate, channels, depth, sample count
     assert payloads(original) == payloads(result)
     assert source.read_bytes() == original
+    if len(sys.argv) > 2:
+        bench = Path(sys.argv[2]).resolve()
+        expected = b"".join(int.from_bytes(raw[i:i + bits // 8], "little", signed=True)
+                            .to_bytes(4, sys.byteorder, signed=True)
+                            for i in range(0, len(raw), bits // 8))
+        assert run(bench, "--pcm", source, packed).stdout == expected * 2
     packed.unlink()
     restored.unlink()
 

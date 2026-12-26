@@ -8,7 +8,7 @@ static void check_tag(void *user, const char *name, const char *value)
     ++*(int *)user;
 }
 
-/* Exercise every whole-slice permutation and its odd tail. */
+/* Round-trip every legal packet length, including partial slices. */
 static void check_planes(unsigned bits)
 {
     int32_t left[ZVELL_BLOCK], right[ZVELL_BLOCK], pcm[2 * ZVELL_BLOCK];
@@ -22,8 +22,7 @@ static void check_planes(unsigned bits)
     zvell_info info = {.rate = 48000, .bits = bits, .channels = 2};
     zvell_stream *s = zvell_encoder(file, &info);
     assert(s);
-    for (unsigned n = 128; n <= ZVELL_BLOCK; n += 128) {
-        assert(zvell_write(s, left, right, n - 1));
+    for (unsigned n = 1; n <= ZVELL_BLOCK; ++n) {
         assert(zvell_write(s, left, right, n));
     }
     assert(zvell_finish(s));
@@ -31,12 +30,10 @@ static void check_planes(unsigned bits)
     rewind(file);
     s = zvell_decoder_audio(file, &info);
     assert(s);
-    for (unsigned n = 128; n <= ZVELL_BLOCK; n += 128) {
-        for (unsigned len = n - 1; len <= n; ++len) {
-            assert(zvell_read(s, pcm, ZVELL_BLOCK) == (int)len);
-            for (unsigned i = 0; i < len; ++i)
-                assert(pcm[2 * i] == left[i] && pcm[2 * i + 1] == right[i]);
-        }
+    for (unsigned n = 1; n <= ZVELL_BLOCK; ++n) {
+        assert(zvell_read(s, pcm, ZVELL_BLOCK) == (int)n);
+        for (unsigned i = 0; i < n; ++i)
+            assert(pcm[2 * i] == left[i] && pcm[2 * i + 1] == right[i]);
     }
     assert(zvell_read(s, pcm, ZVELL_BLOCK) == 0);
     zvell_free(s);

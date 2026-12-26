@@ -1,4 +1,4 @@
-[ZVELL](../README.md) · English · [Русский](cli.ru.md)
+[ZVELL](../README.md) · 🇬🇧 English · [🇷🇺 Русский](cli.ru.md)
 
 # Working with files
 

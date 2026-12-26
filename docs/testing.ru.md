@@ -1,6 +1,8 @@
-[ZVELL](../README.ru.md) · [English](testing.md) · Русский
+[ZVELL](../README.ru.md) · [🇬🇧 English](testing.md) · 🇷🇺 Русский
 
 # Как проверить ZVELL
+
+[Результаты на ПК, ноутбуке и телефоне](results.ru.md)
 
 ## Автоматические тесты
 

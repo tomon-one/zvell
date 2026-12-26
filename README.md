@@ -5,14 +5,15 @@
   </picture>
 </h1>
 
-English · [Русский](README.ru.md)
+🇬🇧 English · [🇷🇺 Русский](README.ru.md)
 
 ZVELL is a lossless audio codec for 16-bit and 24-bit stereo. The command-line
 tool converts FLAC files to `.zvell` and back. The C library lets a player
 decode tracks, read tags and seek to an exact sample frame.
 
-**0.1.0-beta.1 · ZVLG v6** — Keep your original FLAC files while testing.
-Future releases may change the format.
+The tool version is **0.1.0-beta.1**. The first four bytes of a file spell
+`ZVLG`. The next byte identifies the format version, currently 6.
+Keep the original FLAC files while testing. Future releases may change the format.
 
 ## Try it on one track
 
@@ -70,6 +71,7 @@ for the builds, inputs and timings.
 - [Convert files, set the thread count and edit tags](docs/cli.md)
 - [Add playback to a C application](docs/integration.md) · [API header](zvell.h)
 - [Run the tests and compare codecs](docs/testing.md) · [CLI tests](test.py) · [Library tests](test_seek.c)
+- [Desktop, laptop and phone results](docs/results.md) · [bench.c](bench.c)
 
 [Apache License 2.0](LICENSE)
 

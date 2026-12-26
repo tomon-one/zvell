@@ -1,6 +1,8 @@
-[ZVELL](../README.md) · English · [Русский](testing.ru.md)
+[ZVELL](../README.md) · 🇬🇧 English · [🇷🇺 Русский](testing.ru.md)
 
 # Testing ZVELL
+
+[Desktop, laptop and phone results](results.md)
 
 ## Run the suite
 

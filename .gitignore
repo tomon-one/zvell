@@ -1,0 +1,7 @@
+/codec.o
+/libzvell.a
+/test-seek
+/zvell
+*.zvell
+*.flac
+*.raw

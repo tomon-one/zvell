@@ -8,7 +8,7 @@ spaces in quotes. Each command that writes a file needs a fresh output path.
 ## Convert a track
 
 The encoder reads the channel count (1–8) and bit depth (4–32) from the FLAC
-header. ZVELL 0.2.0 reads ZVLG v2, v6 and v7 and writes v2.
+header. ZVELL 0.2.0 reads ZVLG v2 and v6. It writes v2.
 If your player uses the 0.1.0-beta.1 decoder, update it before converting
 tracks or editing tags. That decoder supports only v6 stereo files.
 
@@ -109,7 +109,7 @@ original WAV to recover them.
 The third command prints `TITLE=Morning light` along with the other fields.
 Field names are case insensitive. `tag` replaces all values of the named
 field with one value or adds the field if missing. `untag` removes all its values.
-Both commands copy the audio without re-encoding it. For v6 and v7 input,
+Both commands copy the audio without re-encoding it. For v6 input,
 they update the header and packet checksums in the new v2 file.
 Allow roughly one track's worth of free space for each copy.
 

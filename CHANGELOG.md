@@ -8,7 +8,7 @@ incompatible changes. Keep your original audio files.
 Changes since [0.1.0-beta.1](https://github.com/tomon-one/zvell/releases/tag/v0.1.0-beta.1).
 
 **Compatibility.** `encode`, `tag` and `untag` write [ZVLG v2](docs/format.md).
-The 0.2.0 decoder reads v2, v6 and v7. The 0.1.0-beta.1 decoder reads only v6 stereo files.
+The 0.2.0 decoder reads v2 and v6. The 0.1.0-beta.1 decoder reads only v6 stereo files.
 
 ## Added
 

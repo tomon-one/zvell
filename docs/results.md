@@ -77,7 +77,7 @@ Peak memory (RSS) in KiB includes the process and its libraries.
   (240 FLAC with `--exact`, 384 RIFF, 5 RF64). Encoded packets differed in 49 cases. PCM and metadata matched
   throughout. Default conversion of FLAC files also preserved PCM, tags and pictures for all 232 combinations of bit
   depth and channel count.
-- On the phone, the C API, seeking, four v6/v7 examples and 85 rejection tests passed. The CLI handled 65 MiB of
+- On the phone, the C API, seeking, four compatibility tests and 85 rejection tests passed. The CLI handled 65 MiB of
   metadata in WAV and FLAC. The default mode accepted all 1,024 FLAC blocks. `--exact` needed one free block for this
   sample.
 - For the largest Android tests we used sparse files. A test wrapper skipped writes of zero-filled buffers. We compared
@@ -95,7 +95,7 @@ Peak memory (RSS) in KiB includes the process and its libraries.
 - A Ryzen 5 5600 and a TECNO LF7n (Android 12, ARM64, NDK r28c) exchanged 240 FLAC files encoded with `--exact`, 384
   RIFF files and 5 RF64 files. All 629 originals came back byte for byte in both directions. The compressed audio
   packets differed on 57 inputs. The metadata matched on all 629. All 232 FLAC channel/depth combinations also matched
-  by PCM SHA-256. The phone passed the C and seek tests, four v6/v7 vectors and 32 rejection cases.
+  by PCM SHA-256. The phone passed the C and seek tests, four compatibility tests and 32 rejection cases.
 - On the PC, 8 full tracks at 16 bits and 8 at 24 bits totaled 544,525,109 bytes in their original FLAC files. Default
   ZVELL took 532,529,323 bytes, identical to dev.4. `--exact` took 534,664,462 bytes (+0.40% over default). All 16
   original file hashes matched after restoration, including six files with trailing bytes. We did not re-encode the
@@ -128,7 +128,7 @@ All 372 WAV and C API combinations and all 232 FLAC combinations passed.
 
 - FFmpeg 9.0.3 produced 54 WAV inputs across nine layouts from mono to 7.1.4.
   After conversion to ZVELL and back, the audio bytes and speaker assignments matched.
-- The new decoder read 4 v6 and 228 v7 files from dev.2. The decoded PCM also
+- The new decoder read 232 files from dev.2. The decoded PCM also
   matched after editing tags and writing v2.
 - In a separate check, a Python script verified the v2 checksums and reassembled
   all 372 sample formats using dev.2 to decode individual packets. A build without

@@ -12,7 +12,7 @@ PCM and IEEE Float32 and Float64. The command-line tool converts FLAC or WAV
 to `.zvell` and back. The C library lets a player
 decode tracks, read tags and seek to an exact sample frame.
 
-ZVELL 0.2.0 reads [ZVLG v2](docs/format.md), v6 and v7. Encoding a track
+ZVELL 0.2.0 reads [ZVLG v2](docs/format.md) and v6. Encoding a track
 or editing its tags produces a v2 file. If your player uses the decoder
 from 0.1.0-beta.1, [update it](docs/integration.md) before converting your
 library. The old decoder only reads v6 stereo files.
@@ -87,6 +87,8 @@ in 0.1.0-beta.1. On 36 short clips the savings were 2.91%.
 - [ZVLG v2 binary format, older files and decoder examples](docs/format.md)
 - [Run the tests and compare codecs](docs/testing.md) · [CLI tests](test.py) · [Library tests](test_seek.c)
 - [Desktop, laptop and phone results](docs/results.md) · [bench.c](bench.c)
+
+Tomon used OpenAI Codex to develop the codec and write the tests and documentation.
 
 [Apache License 2.0](LICENSE)
 

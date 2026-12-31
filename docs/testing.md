@@ -13,7 +13,7 @@ and use temporary files. Python assertions must be enabled.
   29 integer depths plus Float32 and Float64. The float checks compare the
   actual bits of signed zeros, subnormals, infinities and NaNs. The WAV tests
   distinguish 7.1 from 5.1.2 and include 7.1.4, malformed chunks and size limits.
-  The suite also reads files from v6 and v7 and checks upgrades to v2 on tag edits.
+  The suite also reads files from v6 and checks upgrades to v2 on tag edits.
 - RIFF and RF64 tests compare whole files, including 16-, 18- and 40-byte
   `fmt ` payloads, sample storage width, padding and chunks after the audio.
   They also cover legacy export, tag edits, a second trip through FLAC,
@@ -32,7 +32,7 @@ and use temporary files. Python assertions must be enabled.
   With `--exact` it compares every byte of the restored FLAC in all 232 cases.
   Additional cases cover different frame sizes, unknown duration, tag changes,
   trailing bytes and corrupt frame records with a valid outer checksum.
-  V7 cases include swapped packets, inconsistent lengths and invalid low bits.
+  Packet tests cover swapped packets, inconsistent lengths and invalid low bits.
 - [test.py](../test.py) compares decoded samples and stream parameters in 32 mono
   and 32 stereo round trips. It covers silence, noise, extreme values and delayed
   channels. It decodes the hand-packed [format examples](format.md).

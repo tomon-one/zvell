@@ -2,7 +2,7 @@
 
 # ZVLG v2 binary format
 
-All new files use v2. The labels v6 and v7 refer to earlier builds. All three use the same packet decoder.
+New files use v2. The same packet decoder reads v6 files.
 
 ## Conventions
 
@@ -17,23 +17,23 @@ Unary q is q zeros followed by one. Align by consuming zeros up to the next byte
 | Offset | Bytes | Meaning |
 |---:|---:|---|
 | 0 | 4 | ASCII `ZVLG` |
-| 4 | 1 | Version 2. The only other accepted values are legacy versions 6 and 7 |
+| 4 | 1 | Format version. New files use 2. The first beta used 6 |
 | 5 | 1 | Bit depth B. Signed integer 4…32, or IEEE 754 binary32 or binary64 at 32 or 64 bits |
 | 6 | 1 | Channel count N, 1…12 |
 | 7 | 1 | Bit 0 allows compact LPC coefficients. Bit 1 selects IEEE 754. Bit 2 is set exactly when H > 0 and is valid only in v2. Bits 3–7 must be zero |
 | 8 | 4 | Sample rate in Hz, 1 through 1,048,575 |
-| 12 | 8 | Low 36 bits give frame count F. Each frame has N samples. Bits 36–63 give H, zero for legacy versions |
+| 12 | 8 | Low 36 bits give frame count F. Each frame has N samples. Bits 36–63 give H, zero for v6 |
 | 20 | 4 | Low word L of the metadata length. Compute `M = H × 2^32 + L` in 64 bits. Reject M above 1,024 × (4 + 0xffffff) bytes |
 | 24 | 4 | CRC-32C of bytes [0,24) followed by bytes [28,28+M) |
 
-Legacy v6 and v7 require integers and N ≤ 8. Require v6 for N ≤ 2 with B in {16,24}, v7 for other legacy combinations.
+v6 requires integer PCM with N ∈ {1,2} and B ∈ {16,24}.
 
 For CRC-32C start with 0xffffffff. XOR each byte into the low byte, then perform eight one-bit right shifts.
 After each shift XOR with 0x82f63b78 if a one shifted out. Complement the final 32 bits. ASCII `123456789` gives 0xe3069283. Audio starts at 28+M.
 Read up to 1,024 blocks to exactly M bytes. Each has `0x80 | type`, a **big-endian** 24-bit payload length and that many bytes. FLAC types are 2 (application), 4 (Vorbis comments), 5 (cue sheet) and 6 (picture).
 Type 4 contains a vendor string, field count and UTF-8 `NAME=value` strings. Each string starts with its length in bytes. Lengths and count are little-endian u32. Keep fields in order across blocks, including duplicates.
 The [WAVEFORMATEXTENSIBLE_CHANNEL_MASK](https://www.rfc-editor.org/rfc/rfc9639.html#section-8.6.2) field assigns speakers in ascending bit order. If absent, use [FLAC order](https://www.rfc-editor.org/rfc/rfc9639.html#section-9.1.3) for N ≤ 8. Above eight channels the default is unassigned.
-In v2, type 126 (`0xfe`) stores a literal FLAC application with ID `zvF1`, `zvW1` or `zvW2`. Export it as type 2 with the same payload. In v6/v7 all applications are literal. Use type 126 for these three IDs when upgrading to v2.
+In v2, type 126 (`0xfe`) stores a literal FLAC application with ID `zvF1`, `zvW1` or `zvW2`. Export it as type 2 with the same payload. In v6 all applications are literal. Use type 126 for these three IDs when upgrading to v2.
 Type 2 payloads starting with ASCII `zvW1` carry one position byte followed by raw WAV chunks. Position 3 with no bytes after it marks an RF64 source and may appear once.
 Other positions occur in nondecreasing order. Concatenate fragments per position (0 before `fmt `, 1 between `fmt ` and `data`, 2 after padded `data`). Each fragment has 1…16,777,210 bytes. Only the last per position may be shorter than the maximum.
 Each run contains complete chunks (four-byte ID, u32 length, payload and one pad byte for odd lengths). Preserve all bytes. Reject embedded `fmt `, `data` and `ds64`. See [`zvW2` and `zvF1`](cli.md#container-metadata) for exact restoration. Audio-only readers can skip these blocks after checking the header CRC.
@@ -50,7 +50,7 @@ Keep the resulting IEEE 754 bits verbatim, including NaN payloads. Interleave al
 Every packet resets history and contains `u16 n, u16 size, u8 mode, payload, u32 CRC`. Require the same n (1…3,968) throughout a block.
 Size counts bytes from n up to the CRC. Require 9 ≤ size ≤ 28,976 for C = 2 or 7 ≤ size ≤ 5 + n × b/8 for C = 1.
 Let t count frames before this block and j number its packets from zero. CRC-32C covers a little-endian u64
-(`32 × t + j` in v2, `t` in v6, `8 × t + j` in v7) followed by the first `size` packet bytes. Verify all packets before emitting the block.
+(`32 × t + j` in v2 or `t` in v6) followed by the first `size` packet bytes. Verify all packets before emitting the block.
 Consume each payload exactly. Advance t by n **once per block**. Require t = F at EOF. F = 0 means no packets.
 To seek, skip `size + 4` bytes per packet, decode the whole target block and discard its leading frames.
 Mode 255 stores raw interleaved two's-complement PCM at b bits in channel order.
@@ -188,13 +188,4 @@ v6, 24-bit mono at 48,000 Hz. First differences then raw PCM yield −2, −1, 0
 5a564c47 06180100 80bb0000 0600000000000000 00000000 26256eaa
 04000800 00 0102ab 95bcadba
 02000b00 ff 000080ffff7f 9c45a9e2
-```
-
-v7, three channels, 25 bits, 48,000 Hz. One block of four packets yields (−16777216,16777215,−1), (1,−2,0).
-```hex
-5a564c47 07190300 80bb0000 0200000000000000 00000000 eaca03ff
-02001100 ff 000080ffff7f000000ffffff f038a544
-02000d00 ff 0000ffffffff0000 a2fad4f0
-02000b00 ff ffffff000000 3d721b0c
-02000800 00 000101 3c033f42
 ```

@@ -8,7 +8,7 @@
 Изменения относительно [0.1.0-beta.1](https://github.com/tomon-one/zvell/releases/tag/v0.1.0-beta.1).
 
 **Совместимость.** Команды `encode`, `tag` и `untag` записывают файлы в формате
-[ZVLG v2](docs/format.ru.md). Декодер 0.2.0 поддерживает v2, v6 и v7.
+[ZVLG v2](docs/format.ru.md). Декодер 0.2.0 поддерживает v2 и v6.
 Декодер 0.1.0-beta.1 поддерживает только стереофайлы v6.
 
 ## Новое

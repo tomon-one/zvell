@@ -93,7 +93,7 @@ flac -t restored.flac
 - [Тесты и сравнение с FLAC](docs/testing.ru.md) · [Тесты утилиты](test.py) · [Тесты библиотеки](test_seek.c)
 - [Результаты на ПК, ноутбуке и телефоне](docs/results.ru.md) · [bench.c](bench.c)
 
-Tomon использовал OpenAI Codex при разработке кодека, написании тестов и документации.
+В разработке кодека, тестов и документации использовался OpenAI Codex.
 
 [Лицензия Apache 2.0](LICENSE)
 

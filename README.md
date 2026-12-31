@@ -88,7 +88,7 @@ in 0.1.0-beta.1. On 36 short clips the savings were 2.91%.
 - [Run the tests and compare codecs](docs/testing.md) · [CLI tests](test.py) · [Library tests](test_seek.c)
 - [Desktop, laptop and phone results](docs/results.md) · [bench.c](bench.c)
 
-Tomon used OpenAI Codex to develop the codec and write the tests and documentation.
+OpenAI Codex was used to develop the codec and write the tests and documentation.
 
 [Apache License 2.0](LICENSE)
 

@@ -1,4 +1,11 @@
+#define _FILE_OFFSET_BITS 64
+#define _POSIX_C_SOURCE 200809L
 #include "zvell.h"
+
+#ifdef _WIN32
+#define ftello _ftelli64
+#define fseeko _fseeki64
+#endif
 
 #include <limits.h>
 #include <math.h>
@@ -36,7 +43,8 @@ _Static_assert(ZVELL_LAGS >= 0 && ZVELL_LAGS <= 3, "invalid delay selection");
 #define ZVELL_FAST 0
 #endif
 enum {
-    VERSION = ZVELL_FORMAT_VERSION, HEADER = 28, GROUP = 512, MAX_ORDER = 4, LPC = 32,
+    VERSION = ZVELL_FORMAT_VERSION, PACKET_VERSION = 6, V2_STRIDE = 32,
+    HEADER = ZVELL_HEADER_SIZE, GROUP = 512, MAX_ORDER = 4, LPC = 32,
     SLICE = 128, ESCAPE = 23, RESIDUAL_BITS = 29,
     RICE = 32, SPLIT = 64, MAX_LOW = 23, UNARY_BITS = 56,
     GROUPS = (ZVELL_BLOCK + GROUP - 1) / GROUP, RADIUS = 4, TAPS = 2 * RADIUS + 1,
@@ -48,21 +56,24 @@ enum {
 
 typedef struct {
     uint64_t frame;
-    long offset;
+    int64_t offset;
 } seek_point;
 
 struct zvell_stream {
     FILE *file;
     zvell_info info;
     uint64_t position;
-    long audio_start;
+    int64_t audio_start;
+    FILE *spool;
+    uint8_t header[HEADER];
     seek_point *index;
     unsigned skip;
     unsigned version;
+    int floating, has_metadata;
     int writing;
     int failed;
     unsigned allow_rc;
-    /* Packet space when writing, one slice of scratch when reading. */
+    /* One slice of scratch when reading. */
     uint8_t *packet;
     int32_t samples[][ZVELL_BLOCK];
 };
@@ -119,68 +130,266 @@ static uint32_t crc(uint32_t state, const uint8_t *p, size_t size)
     return state;
 }
 
-static int valid(const zvell_info *info)
+static int valid(const zvell_info *info, int floating)
 {
-    return info && info->channels == 2 && (info->bits == 16 || info->bits == 24)
+    return info && info->channels && info->channels <= ZVELL_MAX_CHANNELS
+        && (floating ? (info->bits == 32 || info->bits == 64) : (info->bits >= 4 && info->bits <= 32))
         && info->rate > 0 && info->rate <= 1048575 && info->frames < (UINT64_C(1) << 36)
         && info->metadata_size <= ZVELL_MAX_METADATA;
+}
+
+static int valid_header(const zvell_info *info, unsigned version, int floating)
+{
+    if (!valid(info, floating))
+        return 0;
+    if (version == VERSION)
+        return 1;
+    if (floating || info->channels > 8)
+        return 0;
+    return version == (info->channels <= 2 && (info->bits == 16 || info->bits == 24) ? 6u : 7u);
+}
+
+/* Each adjacent pair (or trailing mono channel) is split from the top
+   into signed groups of at most 24 bits, always in most-significant order. */
+static unsigned packets_per_block(const zvell_info *info)
+{
+    return ((info->channels + 1) / 2) * ZVELL_LAYERS(info->bits);
+}
+
+typedef struct {
+    unsigned first, channels, bits, precision, layer, shift;
+    uint64_t offset;
+} packet_info;
+
+static packet_info packet_at(const zvell_stream *s, uint64_t position, unsigned part)
+{
+    unsigned layers = ZVELL_LAYERS(s->info.bits);
+    unsigned layer = part % layers, first = (part / layers) * 2;
+    unsigned remaining = s->info.bits - layer * 24;
+    unsigned precision = remaining > 24 ? 24 : remaining;
+    _Static_assert((ZVELL_MAX_CHANNELS + 1) / 2 * ZVELL_LAYERS(64) <= V2_STRIDE, "packet CRC stride");
+    unsigned stride = s->version == 6 ? 1 : s->version == 7 ? 8 : V2_STRIDE;
+    return (packet_info){first, first + 1 < s->info.channels ? 2u : 1u,
+                         precision <= 16 ? 16u : 24u, precision, layer, remaining - precision,
+                         position * stride + part};
 }
 
 void zvell_free(zvell_stream *s)
 {
     if (s) {
         free(s->index);
-        free((void *)s->info.metadata);
+        if (s->spool)
+            fclose(s->spool);
         free(s);
     }
 }
 
-static void make_header(uint8_t h[HEADER], const zvell_info *info, uint64_t frames)
+/* A decoded view points into the seekable input. A caller constructing
+   metadata can still pass a contiguous buffer. */
+int zvell_read_metadata(const zvell_info *info, uint64_t offset, void *data, size_t size)
 {
-    memcpy(h, MAGIC, 4);
-    h[4] = VERSION;
-    h[5] = (uint8_t)info->bits;
-    h[6] = 2;
-    h[7] = ZVELL_LAGS && !ZVELL_FAST; /* Compact LPC headers may occur. */
-    put32(h + 8, info->rate);
-    put64(h + 12, frames);
-    put32(h + 20, info->metadata_size);
-    put32(h + 24, ~crc(crc(UINT32_MAX, h, 24), info->metadata, info->metadata_size));
+    if (!info || info->metadata_size > ZVELL_MAX_METADATA ||
+        offset > info->metadata_size || size > info->metadata_size - offset || (!data && size))
+        return 0;
+    if (!size)
+        return 1;
+    if (info->metadata) {
+        if (info->metadata_size > SIZE_MAX)
+            return 0;
+        memcpy(data, info->metadata + (size_t)offset, size);
+        return 1;
+    }
+    FILE *file = info->metadata_file;
+    if (!file)
+        return 0;
+    int64_t saved = ftello(file);
+    if (saved < 0 || fseeko(file, (int64_t)(HEADER + offset), SEEK_SET))
+        return 0;
+    int ok = fread(data, 1, size, file) == size;
+    return fseeko(file, saved, SEEK_SET) == 0 && ok;
 }
 
-zvell_stream *zvell_encoder(FILE *output, const zvell_info *info)
+int zvell_metadata_block(const zvell_info *info, uint64_t offset, unsigned *type, unsigned *size)
 {
-    if (!output || !valid(info) || (info->metadata_size && !info->metadata))
+    uint8_t h[4];
+    if (!info || !type || !size)
+        return -1;
+    if (offset == info->metadata_size)
+        return 0;
+    if (!zvell_read_metadata(info, offset, h, sizeof h) || !(h[0] & 128))
+        return -1;
+    *type = h[0] & 127;
+    *size = (unsigned)h[1] << 16 | (unsigned)h[2] << 8 | h[3];
+    return *size <= info->metadata_size - offset - 4 ? 1 : -1;
+}
+
+/* Keep only offsets so editing even a large chain needs one comment at a time. */
+static int comment_offsets(const zvell_info *info, uint64_t *offsets, int adding)
+{
+    if (!info || info->metadata_size > ZVELL_MAX_METADATA)
+        return -1;
+    unsigned blocks = 0;
+    int count = 0;
+    for (uint64_t pos = 0; pos < info->metadata_size;) {
+        unsigned type, length;
+        if (++blocks > ZVELL_MAX_BLOCKS || zvell_metadata_block(info, pos, &type, &length) != 1)
+            return -1;
+        if (type == 4 && offsets)
+            offsets[count++] = pos;
+        pos += length + 4;
+    }
+    return adding && !count && blocks == ZVELL_MAX_BLOCKS ? -1 : count;
+}
+
+unsigned zvell_application_type(const uint8_t id[4])
+{
+    return !memcmp(id, "zvF1", 4) || !memcmp(id, "zvW1", 4) || !memcmp(id, "zvW2", 4)
+        ? ZVELL_LITERAL_APPLICATION : 2;
+}
+
+static int transfer_metadata(const zvell_info *info, uint64_t pos, uint64_t size,
+                             FILE *out, uint32_t *sum)
+{
+    if (!size)
+        return 1;
+    FILE *source = info->metadata ? NULL : info->metadata_file;
+    int64_t saved = -1;
+    if (source) {
+        saved = ftello(source);
+        if (saved < 0 || fseeko(source, (int64_t)(HEADER + pos), SEEK_SET))
+            return 0;
+    }
+    uint8_t buf[32768];
+    /* v6/v7 predate container records. Keep all their APPLICATION payloads
+       literal when a tag edit or re-encode copies them into a v2 stream. */
+    int legacy = out && (info->format_version == 6 || info->format_version == 7);
+    uint64_t next = pos;
+    while (size) {
+        size_t n = size > sizeof buf ? sizeof buf : (size_t)size;
+        int application = 0;
+        if (legacy) {
+            if (next == pos) {
+                unsigned type, length;
+                if (zvell_metadata_block(info, pos, &type, &length) != 1 || length + 4 > size)
+                    break;
+                application = type == 2 && length >= 4;
+                next += length + 4;
+            }
+            if (n > next - pos)
+                n = (size_t)(next - pos);
+        }
+        int ok = source ? fread(buf, 1, n, source) == n : zvell_read_metadata(info, pos, buf, n);
+        if (!ok)
+            break;
+        if (application)
+            buf[0] = (uint8_t)(128 | zvell_application_type(buf + 4));
+        if (out && fwrite(buf, 1, n, out) != n)
+            break;
+        *sum = crc(*sum, buf, n);
+        pos += n;
+        size -= n;
+    }
+    return (!source || !fseeko(source, saved, SEEK_SET)) && !size;
+}
+
+/* Advance a CRC difference through n unchanged bytes. This lets a writer
+   patch an unknown sample count without retaining or rereading metadata. */
+static uint32_t apply_crc_map(const uint32_t map[32], uint32_t value)
+{
+    uint32_t result = 0;
+    for (unsigned i = 0; value; ++i, value >>= 1)
+        if (value & 1)
+            result ^= map[i];
+    return result;
+}
+
+static uint32_t advance_crc(uint32_t delta, uint64_t n)
+{
+    uint32_t map[32], square[32];
+    for (unsigned i = 0; i < 32; ++i)
+        map[i] = crc(UINT32_C(1) << i, (const uint8_t[1]){0}, 1);
+    while (n) {
+        if (n & 1)
+            delta = apply_crc_map(map, delta);
+        n >>= 1;
+        if (!n)
+            break;
+        for (unsigned i = 0; i < 32; ++i)
+            square[i] = apply_crc_map(map, map[i]);
+        memcpy(map, square, sizeof map);
+    }
+    return delta;
+}
+
+static void set_lengths(uint8_t *h, uint64_t frames, uint64_t size)
+{
+    h[7] = (uint8_t)((h[7] & 3) | (size > UINT32_MAX ? 4 : 0));
+    put64(h + 12, frames | ((size >> 32) << 36));
+    put32(h + 20, (uint32_t)size);
+}
+
+static zvell_stream *open_encoder(FILE *output, const zvell_info *info, int floating)
+{
+    if (!output || !valid(info, floating) || comment_offsets(info, NULL, 0) < 0)
         return NULL;
     size_t plane = ZVELL_BLOCK * sizeof(int32_t);
     _Static_assert(MAX_PACKET + 8 <= 2 * ZVELL_BLOCK * sizeof(int32_t), "two planes");
-    zvell_stream *s = calloc(1, sizeof *s + 5 * plane);
+    unsigned work = info->bits > 24 ? 7 : info->channels == 1 ? 4 : 5;
+    zvell_stream *s = calloc(1, sizeof *s + work * plane);
     if (!s)
         return NULL;
-    s->packet = (uint8_t *)(s->samples + 3);
     s->file = output;
     s->info = *info;
+    s->version = VERSION;
+    s->floating = floating;
     s->writing = 1;
     s->info.metadata = NULL;
-    /* With a known length the CRC can consume the caller's metadata now.
-       Leave the magic blank until the stream has been written completely. */
-    uint8_t header[HEADER] = {0};
-    if (info->frames) {
-        make_header(header, info, info->frames);
-        memset(header, 0, 4);
-    } else if (info->metadata_size) {
-        uint8_t *metadata = malloc(info->metadata_size);
-        if (!metadata)
+    s->info.metadata_file = NULL;
+    uint8_t *h = s->header;
+    memcpy(h, MAGIC, 4);
+    h[4] = VERSION;
+    h[5] = (uint8_t)info->bits;
+    h[6] = (uint8_t)info->channels;
+    h[7] = (ZVELL_LAGS && !ZVELL_FAST) | (floating << 1);
+    put32(h + 8, info->rate);
+    set_lengths(h, info->frames, info->metadata_size);
+    uint32_t sum = crc(UINT32_MAX, h, 24);
+    /* Leave the magic blank until the stream has been written completely. */
+    int staged = !info->metadata && info->metadata_file == output;
+    if (staged) {
+        if (ftello(output) != (int64_t)(HEADER + info->metadata_size))
             goto fail;
-        s->info.metadata = memcpy(metadata, info->metadata, info->metadata_size);
-    }
-    if (fwrite(header, 1, HEADER, output) != HEADER || (info->metadata_size &&
-        fwrite(info->metadata, 1, info->metadata_size, output) != info->metadata_size))
+    } else if (fwrite((uint8_t[HEADER]){0}, 1, HEADER, output) != HEADER)
         goto fail;
+    if (!transfer_metadata(info, 0, info->metadata_size, staged ? NULL : output, &sum))
+        goto fail;
+    put32(h + 24, ~sum);
     return s;
 fail:
     zvell_free(s);
     return NULL;
+}
+
+zvell_stream *zvell_encoder(FILE *output, const zvell_info *info)
+{
+    return open_encoder(output, info, 0);
+}
+
+zvell_stream *zvell_encoder_float(FILE *output, const zvell_info *info)
+{
+    return open_encoder(output, info, 1);
+}
+
+int zvell_is_float(const zvell_stream *s)
+{
+    return s && s->floating;
+}
+
+/* Append mode can accept the seek but put the header at EOF. */
+static int write_header(FILE *file, const uint8_t *header)
+{
+    return !fseek(file, 0, SEEK_SET) && fwrite(header, 1, HEADER, file) == HEADER &&
+           !fflush(file) && ftello(file) == HEADER;
 }
 
 int zvell_finish(zvell_stream *s)
@@ -190,55 +399,67 @@ int zvell_finish(zvell_stream *s)
     s->failed = 1;
     if (s->info.frames && s->info.frames != s->position)
         return 0;
-    if (fseek(s->file, 0, SEEK_SET))
-        return 0;
-    if (s->info.frames)
-        return fwrite(MAGIC, 1, 4, s->file) == 4 && fflush(s->file) == 0;
-    uint8_t header[HEADER];
-    make_header(header, &s->info, s->position);
-    return fwrite(header, 1, HEADER, s->file) == HEADER && fflush(s->file) == 0;
+    uint8_t *h = s->header;
+    if (!s->info.frames && s->position) {
+        uint32_t before = crc(UINT32_MAX, h, 24);
+        set_lengths(h, s->position, s->info.metadata_size);
+        uint32_t delta = before ^ crc(UINT32_MAX, h, 24);
+        put32(h + 24, get32(h + 24) ^ advance_crc(delta, s->info.metadata_size));
+    }
+    return write_header(s->file, h);
 }
 
 static zvell_stream *open_decoder(FILE *input, zvell_info *info, int keep_metadata)
 {
     uint8_t h[HEADER];
     if (!input || !info || fread(h, 1, HEADER, input) != HEADER ||
-        memcmp(h, MAGIC, 4) || h[4] != VERSION || h[7] > (ZVELL_LAGS != 0))
+        memcmp(h, MAGIC, 4) || (h[7] & ~7u) || ((h[7] & 1) && !ZVELL_LAGS))
         return NULL;
-    zvell_info format = {get32(h + 8), h[5], h[6], get64(h + 12), NULL, get32(h + 20)};
-    if (!valid(&format))
+    uint64_t frames = get64(h + 12), upper = frames >> 36;
+    if (!!upper != !!(h[7] & 4) || (upper && h[4] != VERSION))
         return NULL;
-    unsigned work_bytes = (h[4] < 5 ? GROUP : SLICE) * sizeof(int32_t);
+    zvell_info format = {.format_version = h[4], .rate = get32(h + 8), .bits = h[5], .channels = h[6],
+                         .frames = frames & ((UINT64_C(1) << 36) - 1),
+                         .metadata_size = get32(h + 20) | (upper << 32)};
+    int floating = (h[7] >> 1) & 1;
+    if (!valid_header(&format, h[4], floating))
+        return NULL;
+    unsigned work_bytes = SLICE * sizeof(int32_t);
+    if (packets_per_block(&format) > 1)
+        work_bytes += (format.channels == 1 ? 1 : 2) * ZVELL_BLOCK * sizeof(int32_t);
     zvell_stream *s = calloc(1, sizeof *s + work_bytes);
     if (!s)
         return NULL;
     uint32_t checksum = crc(UINT32_MAX, h, 24);
-    uint32_t remaining = format.metadata_size;
+    uint64_t remaining = format.metadata_size;
     s->packet = (uint8_t *)(s + 1);
-    uint8_t *buffer = s->packet;
-    if (keep_metadata && remaining) {
-        buffer = malloc(remaining);
-        if (!buffer)
-            goto fail;
-        s->info.metadata = buffer;
+    if (remaining && keep_metadata) {
+        format.metadata_file = input;
+        if (ftello(input) != HEADER) {
+            /* A pipe or embedded stream has no metadata at absolute offset 28. */
+            s->spool = tmpfile();
+            if (!s->spool || fseek(s->spool, HEADER, SEEK_SET))
+                goto fail;
+            format.metadata_file = s->spool;
+        }
     }
     while (remaining) {
-        size_t size = remaining;
-        if (!keep_metadata && size > work_bytes)
-            size = work_bytes;
-        if (fread(buffer, 1, size, input) != size)
+        size_t size = remaining < work_bytes ? (size_t)remaining : work_bytes;
+        if (fread(s->packet, 1, size, input) != size ||
+            (s->spool && fwrite(s->packet, 1, size, s->spool) != size))
             goto fail;
-        checksum = crc(checksum, buffer, size);
-        remaining -= (uint32_t)size;
+        checksum = crc(checksum, s->packet, size);
+        remaining -= size;
     }
-    if (~checksum != get32(h + 24))
+    if (~checksum != get32(h + 24) || (s->spool && fflush(s->spool)))
         goto fail;
-    s->audio_start = ftell(input);
-    format.metadata = s->info.metadata;
+    s->audio_start = ftello(input);
     if (!keep_metadata)
         format.metadata_size = 0;
     s->version = h[4];
-    s->allow_rc = h[7];
+    s->floating = floating;
+    s->has_metadata = keep_metadata;
+    s->allow_rc = h[7] & 1;
     s->file = input;
     s->info = format;
     *info = format;
@@ -261,9 +482,13 @@ zvell_stream *zvell_decoder_audio(FILE *input, zvell_info *info)
 void zvell_release_metadata(zvell_stream *s)
 {
     if (s && !s->writing) {
-        free((void *)s->info.metadata);
+        if (s->spool)
+            fclose(s->spool);
+        s->spool = NULL;
+        s->info.metadata_file = NULL;
         s->info.metadata = NULL;
         s->info.metadata_size = 0;
+        s->has_metadata = 0;
     }
 }
 
@@ -2327,18 +2552,39 @@ static uint32_t packet_crc(uint64_t position, const uint8_t *packet, unsigned by
     return ~crc(crc(UINT32_MAX, offset, 8), packet, bytes);
 }
 
-#ifndef ZVELL_PARALLEL
-static
-#endif
-unsigned zvell_packet(int32_t (*residual)[ZVELL_BLOCK], unsigned bits, uint64_t position,
-                      const int32_t *left, const int32_t *right, unsigned n)
+static uint8_t *pack_mono(uint8_t *packet, int32_t (*work)[ZVELL_BLOCK],
+                          unsigned bits, const int32_t *samples, unsigned n)
 {
-    if (!residual || !left || !right || !n || n > ZVELL_BLOCK ||
-        (bits != 16 && bits != 24) || position >= (UINT64_C(1) << 36) - n)
-        return 0;
+    int32_t limit = 1 << (bits - 1);
+    for (unsigned i = 0; i < n; ++i)
+        if (samples[i] < -limit || samples[i] >= limit)
+            return NULL;
+
+    packet[4] = 0;
+    plan p = choose_plan(samples, work[0], work[1], n, bits);
+    int spill;
+    uint8_t *end = pack(packet + 5, work[0], n, &p, (uint8_t *)work[1], work[2], bits, &spill);
+    if (!end)
+        return NULL;
+    /* The decoder expands the packet in a single PCM plane. Reserve eight
+       bytes for lookahead and fall back to raw PCM if any slice would overlap. */
+    unsigned step = bits / 8;
+    if (end - (packet + 5) > n * step || spill > 4 * (ZVELL_BLOCK - (int)n) - 8) {
+        packet[4] = 255;
+        end = packet + 5;
+        for (unsigned i = 0; i < n; ++i) {
+            put32(end, (uint32_t)samples[i]);
+            end += step;
+        }
+    }
+    return end;
+}
+
+static uint8_t *pack_stereo(uint8_t *packet, int32_t (*residual)[ZVELL_BLOCK],
+                            unsigned bits, const int32_t *left, const int32_t *right, unsigned n)
+{
     /* Mid and side use the future left and right residual planes. Process
        them first, then read left and right directly from the caller. */
-    uint8_t *packet = (uint8_t *)(residual + 3);
     int32_t *mid = residual[LEFT], *side = residual[RIGHT];
     int32_t limit = 1 << (bits - 1);
 #if defined(__aarch64__) && defined(__ARM_NEON)
@@ -2468,20 +2714,102 @@ unsigned zvell_packet(int32_t (*residual)[ZVELL_BLOCK], unsigned bits, uint64_t 
             end += step;
         }
     }
-    unsigned bytes = (unsigned)(end - packet);
-    put32(packet, n | (bytes << 16));
-    put32(end, packet_crc(position, packet, bytes));
-    return bytes + 4;
+    return end;
+}
+
+/* Never load an IEEE sample into a floating-point register. This keeps
+   signalling NaNs, signed zeros and subnormals intact on every host. */
+static uint64_t float_word(const uint8_t *src, unsigned bits)
+{
+    if (bits == 32) {
+        uint32_t word;
+        memcpy(&word, src, sizeof word);
+        return word;
+    }
+    uint64_t word;
+    memcpy(&word, src, sizeof word);
+    return word;
+}
+
+/* Reverse negative magnitudes so -0 and +0 become adjacent signed codes.
+   The same transform restores the original bits. */
+static uint64_t flip_negative(uint64_t word, unsigned bits)
+{
+    uint64_t sign = UINT64_C(1) << (bits - 1);
+    return word & sign ? word ^ (sign - 1) : word;
 }
 
 #ifndef ZVELL_PARALLEL
 static
 #endif
+unsigned zvell_pack_block(int32_t (*work)[ZVELL_BLOCK], const zvell_stream *s,
+                          uint64_t position, const int32_t *const planes[],
+                          const void *float_pcm, unsigned n, uint8_t *out)
+{
+    if (!work || !s || !s->writing || (s->floating ? !float_pcm : !planes) ||
+        !n || n > ZVELL_BLOCK || position >= (UINT64_C(1) << 36) - n)
+        return 0;
+    const zvell_info *info = &s->info;
+    unsigned total = 0, count = packets_per_block(info);
+    uint8_t *packet = (uint8_t *)(work + 3);
+    for (unsigned part = 0; part < count; ++part) {
+        packet_info p = packet_at(s, position, part);
+        const int32_t *input[2] = {NULL, NULL};
+        for (unsigned c = 0; c < p.channels; ++c) {
+            if (s->floating) {
+                unsigned step = info->bits / 8;
+                for (unsigned i = 0; i < n; ++i) {
+                    unsigned index = i * info->channels + p.first + c;
+                    uint64_t word = float_word((const uint8_t *)float_pcm + index * step, info->bits);
+                    word = flip_negative(word, info->bits);
+                    work[5 + c][i] = wrap((uint32_t)(word >> p.shift), p.precision - 1);
+                }
+                input[c] = work[5 + c];
+                continue;
+            }
+            const int32_t *src = planes[p.first + c];
+            if (!src)
+                return 0;
+            if (info->bits > 24) {
+                for (unsigned i = 0; i < n; ++i) {
+                    uint32_t v = (uint32_t)src[i];
+                    if (!p.layer && info->bits < 32 && wrap(v, info->bits - 1) != src[i])
+                        return 0;
+                    work[5 + c][i] = wrap(v >> p.shift, p.precision - 1);
+                }
+                src = work[5 + c];
+            } else if (p.precision < p.bits) {
+                for (unsigned i = 0; i < n; ++i)
+                    if (wrap((uint32_t)src[i], p.precision - 1) != src[i])
+                        return 0;
+            }
+            input[c] = src;
+        }
+        uint8_t *end = input[1] ? pack_stereo(packet, work, p.bits, input[0], input[1], n)
+                                : pack_mono(packet, work, p.bits, input[0], n);
+        if (!end)
+            return 0;
+        unsigned bytes = (unsigned)(end - packet);
+        if (bytes + 4 > MAX_PACKET || bytes + 4 > p.channels * sizeof *work)
+            return 0;
+        put32(packet, n | (bytes << 16));
+        put32(end, packet_crc(p.offset, packet, bytes));
+        bytes += 4;
+        if (out)
+            memcpy(out + total, packet, bytes);
+        else if (fwrite(packet, 1, bytes, s->file) != bytes)
+            return 0;
+        total += bytes;
+    }
+    return total;
+}
+
+#ifdef ZVELL_PARALLEL
 int zvell_append(zvell_stream *s, const void *packet, unsigned bytes, unsigned n)
 {
     if (!s || !s->writing || s->failed)
         return 0;
-    if (!packet || bytes < 13 || bytes > MAX_PACKET || !n || n > ZVELL_BLOCK ||
+    if (!packet || !bytes || bytes > packets_per_block(&s->info) * MAX_PACKET || !n || n > ZVELL_BLOCK ||
         s->position + n >= (UINT64_C(1) << 36) ||
         fwrite(packet, 1, bytes, s->file) != bytes) {
         s->failed = 1;
@@ -2490,13 +2818,36 @@ int zvell_append(zvell_stream *s, const void *packet, unsigned bytes, unsigned n
     s->position += n;
     return 1;
 }
+#endif
 
-int zvell_write(zvell_stream *s, const int32_t *left, const int32_t *right, unsigned n)
+static int write_block(zvell_stream *s, const int32_t *const planes[], const void *float_pcm,
+                       unsigned channels, unsigned n)
 {
     if (!s || !s->writing || s->failed)
         return 0;
-    unsigned bytes = zvell_packet(s->samples, s->info.bits, s->position, left, right, n);
-    return zvell_append(s, s->packet, bytes, n);
+    if (channels != s->info.channels ||
+        !zvell_pack_block(s->samples, s, s->position, planes, float_pcm, n, NULL)) {
+        s->failed = 1;
+        return 0;
+    }
+    s->position += n;
+    return 1;
+}
+
+int zvell_write_float(zvell_stream *s, const void *pcm, unsigned channels, unsigned n)
+{
+    return write_block(s, NULL, pcm, channels, n);
+}
+
+int zvell_write_planar(zvell_stream *s, const int32_t *const planes[], unsigned channels, unsigned n)
+{
+    return write_block(s, planes, NULL, channels, n);
+}
+
+int zvell_write(zvell_stream *s, const int32_t *left, const int32_t *right, unsigned n)
+{
+    const int32_t *planes[] = {left, right};
+    return zvell_write_planar(s, planes, right ? 2 : 1, n);
 }
 
 static unsigned zeros64(uint64_t word)
@@ -2959,10 +3310,14 @@ static const uint8_t *unpack_local(const uint8_t *src, payload *in, int32_t *dat
     if (!src)
         return NULL;
     for (unsigned g = 0; g < groups; ++g) {
-        if (!get64((const uint8_t *)weights[g]))
-            continue;
         unsigned start = g ? g * GROUP : order + LOCAL_TAPS;
         unsigned end = group_end(g * GROUP, n, 0, GROUP);
+        if (!get64((const uint8_t *)weights[g])) {
+            /* The next filter can use this group's residuals as history. */
+            for (unsigned i = start; i < end; ++i)
+                data[i] = wrap((uint32_t)data[i], bits);
+            continue;
+        }
         int32_t coefficients[LOCAL_TAPS];
         for (unsigned j = 0; j < LOCAL_TAPS; ++j)
             coefficients[j] = weights[g][j];
@@ -3282,11 +3637,15 @@ INLINE uint32_t interleave(int32_t *pcm, int32_t *work, unsigned n,
     return range;
 }
 
-static int valid_packet(const zvell_stream *s, uint64_t position, unsigned n, unsigned bytes)
+/* All packets in a block cover the same range of frames. */
+static int valid_packet(const zvell_stream *s, packet_info p, uint64_t position,
+                        unsigned frames, unsigned n, unsigned bytes)
 {
-    unsigned limit = s->version < 5 ? LEGACY_PACKET : MAX_PACKET;
-    return n && n <= ZVELL_BLOCK && n <= s->info.frames - position &&
-           bytes >= 9 && bytes <= limit - 4;
+    if (!n || n > ZVELL_BLOCK || n > s->info.frames - position || (frames && frames != n))
+        return 0;
+    if (p.channels == 1)
+        return bytes >= 7 && bytes <= 5 + n * (p.bits / 8);
+    return bytes >= 9 && bytes <= MAX_PACKET - 4;
 }
 
 int zvell_seek(zvell_stream *s, uint64_t target)
@@ -3309,25 +3668,33 @@ int zvell_seek(zvell_stream *s, uint64_t target)
     seek_point p = s->index[i];
     s->failed = 1;
     while (p.frame < target) {
-        uint8_t prefix[4];
-        if (fseek(s->file, p.offset, SEEK_SET) || fread(prefix, 1, 4, s->file) != 4)
-            return 0;
-        uint32_t header = get32(prefix);
-        unsigned n = header & 65535, bytes = header >> 16;
-        if (!valid_packet(s, p.frame, n, bytes) || p.offset > LONG_MAX - (long)bytes - 4)
-            return 0;
-        if (target - p.frame < n)
+        int64_t next = p.offset;
+        unsigned frames = 0;
+        for (unsigned part = 0; part < packets_per_block(&s->info); ++part) {
+            uint8_t prefix[4];
+            if (fseeko(s->file, next, SEEK_SET) || fread(prefix, 1, 4, s->file) != 4)
+                return 0;
+            uint32_t header = get32(prefix);
+            unsigned n = header & 65535, bytes = header >> 16;
+            packet_info shape = packet_at(s, p.frame, part);
+            if (!valid_packet(s, shape, p.frame, frames, n, bytes) ||
+                next > INT64_MAX - bytes - 4)
+                return 0;
+            frames = n;
+            next += bytes + 4;
+        }
+        if (target - p.frame < frames)
             break;
-        p.offset += bytes + 4;
-        p.frame += n;
+        p.offset = next;
+        p.frame += frames;
         i = (unsigned)(p.frame / span);
         if (!s->index[i].offset)
             s->index[i] = p;
     }
     if (target == s->info.frames &&
-        (fseek(s->file, 0, SEEK_END) || ftell(s->file) != p.offset))
+        (fseek(s->file, 0, SEEK_END) || ftello(s->file) != p.offset))
         return 0;
-    if (fseek(s->file, p.offset, SEEK_SET))
+    if (fseeko(s->file, p.offset, SEEK_SET))
         return 0;
     s->position = p.frame;
     s->skip = (unsigned)(target - p.frame);
@@ -3335,41 +3702,37 @@ int zvell_seek(zvell_stream *s, uint64_t target)
     return 1;
 }
 
-static int read_packet(zvell_stream *s, int32_t *pcm, unsigned capacity)
+static int read_packet(zvell_stream *s, int32_t *pcm, packet_info shape, unsigned frames)
 {
-    if (!s || s->writing || s->failed || !pcm || capacity < ZVELL_BLOCK)
-        return -1;
-    if (s->position == s->info.frames) {
-        s->failed = fgetc(s->file) != EOF || ferror(s->file);
-        return s->failed ? -1 : 0;
-    }
-    s->failed = 1;
     _Static_assert(MAX_PACKET + 8 <= 2 * ZVELL_BLOCK * sizeof *pcm, "packet must fit PCM");
+    _Static_assert(5 + 3 * ZVELL_BLOCK + 8 <= ZVELL_BLOCK * sizeof *pcm, "mono packet must fit PCM");
     uint8_t prefix[4];
     if (fread(prefix, 1, 4, s->file) != 4)
         return -1;
     uint32_t header = get32(prefix);
     unsigned n = header & 65535, bytes = header >> 16;
-    if (!valid_packet(s, s->position, n, bytes) || s->skip >= n)
+    if (!valid_packet(s, shape, s->position, frames, n, bytes) || s->skip >= n)
         return -1;
-    uint8_t *end = (uint8_t *)pcm + 2 * ZVELL_BLOCK * sizeof *pcm - 8;
+    unsigned channels = shape.channels;
+    uint8_t *end = (uint8_t *)pcm + channels * ZVELL_BLOCK * sizeof *pcm - 8;
     uint8_t *packet = end - bytes;
     memcpy(packet, prefix, 4);
     if (fread(packet + 4, 1, bytes, s->file) != bytes)
         return -1;
     unsigned mode = packet[4] & 3, direction = packet[4] >> 2;
     if ((direction > 2 && packet[4] != 255) ||
-        get32(end) != packet_crc(s->position, packet, bytes))
+        get32(end) != packet_crc(shape.offset, packet, bytes))
         return -1;
     memset(end, 0, 8);
     if (packet[4] == 255) {
-        unsigned bits = s->info.bits, step = bits / 8;
-        if (bytes != 5 + 2 * n * step)
+        unsigned bits = shape.bits, step = bits / 8;
+        unsigned samples = channels * n;
+        if (bytes != 5 + samples * step)
             return -1;
         const uint8_t *src = packet + 5;
         uint32_t sign = 1u << (bits - 1);
-        for (unsigned i = 0; i < 2 * n; i += SLICE) {
-            unsigned count = 2 * n - i < SLICE ? 2 * n - i : SLICE;
+        for (unsigned i = 0; i < samples; i += SLICE) {
+            unsigned count = samples - i < SLICE ? samples - i : SLICE;
             int32_t *work = (int32_t *)s->packet;
             for (unsigned j = 0; j < count; ++j) {
                 uint32_t v = get32(src) & (2 * sign - 1);
@@ -3378,10 +3741,10 @@ static int read_packet(zvell_stream *s, int32_t *pcm, unsigned capacity)
             }
             memcpy(pcm + i, work, count * sizeof *work);
         }
-        s->position += n;
-        s->failed = 0;
         return (int)n;
     }
+    if (channels == 1 && packet[4] != 0)
+        return -1;
     int32_t *a = pcm, *b = pcm + n;
     const uint8_t *next = packet + 5;
     unsigned mask = 0;
@@ -3397,12 +3760,22 @@ static int read_packet(zvell_stream *s, int32_t *pcm, unsigned capacity)
             weights[j] = unfold(*next++);
         }
     }
-    /* Decode both residuals before LPC overwrites the reference in place. */
+    uint32_t limit = 1u << (shape.bits - 1);
     plan p[2];
     payload in = {.end = end, .work = (int32_t *)s->packet, .allow_rc = s->allow_rc};
-    next = unpack(next, &in, a, n, s->version, s->info.bits, &p[0]);
+    /* All three containers use the same v6 predictor and residual syntax. */
+    next = unpack(next, &in, a, n, PACKET_VERSION, shape.bits, &p[0]);
+    if (channels == 1) {
+        if (next != end || !restore(a, n, &p[0], PACKET_VERSION, shape.bits))
+            return -1;
+        uint32_t range = 0;
+        for (unsigned i = 0; i < n; ++i)
+            range |= (uint32_t)a[i] + limit;
+        return range < 2 * limit ? (int)n : -1;
+    }
+    /* Decode both residuals before LPC overwrites the reference in place. */
     if (next)
-        next = unpack(next, &in, b, n, s->version, s->info.bits, &p[1]);
+        next = unpack(next, &in, b, n, PACKET_VERSION, shape.bits, &p[1]);
     int complete = next && next == in.end;
     if (!complete)
         return -1;
@@ -3410,12 +3783,11 @@ static int read_packet(zvell_stream *s, int32_t *pcm, unsigned capacity)
         if (p[0].order <= MAX_ORDER || p[1].order <= MAX_ORDER)
             return -1;
         apply_cross(direction == 1 ? b : a, direction == 1 ? a : b,
-                    n, s->info.bits, weights, mask, 1);
+                    n, shape.bits, weights, mask, 1);
     }
-    if (!restore(a, n, &p[0], s->version, s->info.bits) ||
-        !restore(b, n, &p[1], s->version, s->info.bits))
+    if (!restore(a, n, &p[0], PACKET_VERSION, shape.bits) ||
+        !restore(b, n, &p[1], PACKET_VERSION, shape.bits))
         return -1;
-    uint32_t limit = 1u << (s->info.bits - 1);
     uint32_t range;
     unsigned run = pair_planes(pcm, n, in.work);
     switch (mode) {
@@ -3426,20 +3798,78 @@ static int read_packet(zvell_stream *s, int32_t *pcm, unsigned capacity)
     }
     if (range >= 2 * limit)
         return -1;
-    s->position += n;
-    s->failed = 0;
     return (int)n;
+}
+
+static int read_block(zvell_stream *s, void *pcm, unsigned capacity, int floating)
+{
+    if (!s || s->writing || s->failed || !pcm || capacity < ZVELL_BLOCK || s->floating != floating)
+        return -1;
+    if (s->position == s->info.frames) {
+        s->failed = fgetc(s->file) != EOF || ferror(s->file);
+        return s->failed ? -1 : 0;
+    }
+    s->failed = 1;
+    unsigned count = packets_per_block(&s->info);
+    unsigned step = floating ? s->info.bits / 8 : sizeof(int32_t);
+    int32_t *pair = count == 1 ? pcm : (int32_t *)s->packet + SLICE;
+    int n = 0;
+    for (unsigned part = 0; part < count; ++part) {
+        packet_info p = packet_at(s, s->position, part);
+        n = read_packet(s, pair, p, (unsigned)n);
+        if (n < 0)
+            return -1;
+        if (count == 1 && p.precision == p.bits)
+            break;
+        for (unsigned i = 0; i < (unsigned)n; ++i) {
+            for (unsigned c = 0; c < p.channels; ++c) {
+                int32_t v = pair[i * p.channels + c];
+                if (p.precision < p.bits && wrap((uint32_t)v, p.precision - 1) != v)
+                    return -1;
+                unsigned index = i * s->info.channels + p.first + c;
+                if (floating) {
+                    uint8_t *ptr = (uint8_t *)pcm + step * index;
+                    uint64_t word = p.layer ? float_word(ptr, s->info.bits) : 0;
+                    word = (word << p.precision) | ((uint32_t)v & ((1u << p.precision) - 1));
+                    if (!p.shift)
+                        word = flip_negative(word, s->info.bits);
+                    if (step == 4) {
+                        uint32_t narrow = (uint32_t)word;
+                        memcpy(ptr, &narrow, sizeof narrow);
+                    } else {
+                        memcpy(ptr, &word, sizeof word);
+                    }
+                    continue;
+                }
+                int32_t *dst = (int32_t *)pcm + index;
+                if (p.layer) {
+                    int32_t scale = 1 << p.precision;
+                    *dst = *dst * scale + (int32_t)((uint32_t)v & (unsigned)(scale - 1));
+                } else {
+                    *dst = v;
+                }
+            }
+        }
+    }
+    s->position += (unsigned)n;
+    s->failed = 0;
+    if (s->skip) {
+        n -= (int)s->skip;
+        unsigned stride = s->info.channels * step;
+        memmove(pcm, (uint8_t *)pcm + stride * s->skip, stride * (unsigned)n);
+        s->skip = 0;
+    }
+    return n;
 }
 
 int zvell_read(zvell_stream *s, int32_t *pcm, unsigned capacity)
 {
-    int n = read_packet(s, pcm, capacity);
-    if (n > 0 && s->skip) {
-        n -= (int)s->skip;
-        memmove(pcm, pcm + 2 * s->skip, 2 * (unsigned)n * sizeof *pcm);
-        s->skip = 0;
-    }
-    return n;
+    return read_block(s, pcm, capacity, 0);
+}
+
+int zvell_read_float(zvell_stream *s, void *pcm, unsigned capacity)
+{
+    return read_block(s, pcm, capacity, 1);
 }
 
 /* Metadata contains independent FLAC blocks. Vorbis lengths inside type 4
@@ -3484,31 +3914,18 @@ static int same_name(const char *a, const char *b)
     return *a == *b;
 }
 
-static int comments(const zvell_info *info, unsigned *offset, unsigned *size, int adding)
+static uint8_t *read_comment(const zvell_info *info, uint64_t offset, unsigned *size)
 {
-    if (!info || info->metadata_size > ZVELL_MAX_METADATA ||
-        (info->metadata_size && !info->metadata))
-        return 0;
-    *offset = info->metadata_size;
-    *size = 0;
-    unsigned count = 0;
-    for (unsigned pos = 0; pos < info->metadata_size;) {
-        const uint8_t *p = info->metadata + pos;
-        unsigned left = info->metadata_size - pos;
-        if (left < 4 || !(p[0] & 128) || ++count > 1024)
-            return 0;
-        unsigned length = 4u + ((unsigned)p[1] << 16) + ((unsigned)p[2] << 8) + p[3];
-        if (length > left)
-            return 0;
-        if (p[0] == 132) {
-            if (*size || length < 12 || get32(p + 4) > length - 12)
-                return 0;
-            *offset = pos;
-            *size = length;
-        }
-        pos += length;
+    unsigned type, length;
+    if (zvell_metadata_block(info, offset, &type, &length) != 1 || type != 4 || length < 8)
+        return NULL;
+    *size = length + 4;
+    uint8_t *block = malloc(*size);
+    if (!block || !zvell_read_metadata(info, offset, block, *size) || get32(block + 4) > length - 8) {
+        free(block);
+        return NULL;
     }
-    return !adding || *size || count < 1024;
+    return block;
 }
 
 static int walk_tags(const uint8_t *block, unsigned size, zvell_tag_fn visit, void *user)
@@ -3544,10 +3961,59 @@ static int walk_tags(const uint8_t *block, unsigned size, zvell_tag_fn visit, vo
 
 int zvell_tags(const zvell_info *info, zvell_tag_fn visit, void *user)
 {
-    unsigned offset, size;
-    if (!visit || !comments(info, &offset, &size, 0))
+    uint64_t offsets[ZVELL_MAX_BLOCKS];
+    int count = comment_offsets(info, offsets, 0);
+    if (!visit || count < 0)
         return 0;
-    return !size || walk_tags(info->metadata + offset, size, visit, user);
+    for (int i = 0; i < count; ++i) {
+        unsigned size;
+        uint8_t *block = read_comment(info, offsets[i], &size);
+        int ok = block && walk_tags(block, size, visit, user);
+        free(block);
+        if (!ok)
+            return 0;
+    }
+    return 1;
+}
+
+typedef struct {
+    uint32_t mask;
+    int found;
+} speaker_layout;
+
+static void read_mask(void *user, const char *name, const char *value)
+{
+    if (!same_name(name, "WAVEFORMATEXTENSIBLE_CHANNEL_MASK"))
+        return;
+    speaker_layout *layout = user;
+    if (layout->found || value[0] != '0' || (value[1] != 'x' && value[1] != 'X') ||
+        !value[2] || value[2 + strspn(value + 2, "0123456789abcdefABCDEF")]) {
+        layout->found = -1;
+        return;
+    }
+    unsigned long mask = strtoul(value + 2, NULL, 16);
+    layout->found = mask <= 0x3ffff ? 1 : -1;
+    layout->mask = (uint32_t)mask;
+}
+
+int zvell_channel_mask(const zvell_stream *s, uint32_t *mask)
+{
+    /* RFC 9639 sections 8.6.2 and 9.1.3. Above eight channels the order
+       is unspecified unless the source supplied a speaker mask. */
+    static const uint32_t defaults[] = {0, 4, 3, 7, 0x33, 0x37, 0x3f, 0x70f, 0x63f};
+    speaker_layout layout = {0};
+    if (!s || !s->has_metadata || !mask ||
+        !zvell_tags(&s->info, read_mask, &layout) || layout.found < 0)
+        return 0;
+    if (!layout.found && s->info.channels <= 8)
+        layout.mask = defaults[s->info.channels];
+    unsigned assigned = 0;
+    for (uint32_t bits = layout.mask; bits; bits &= bits - 1)
+        ++assigned;
+    if (assigned > s->info.channels)
+        return 0;
+    *mask = layout.mask;
+    return 1;
 }
 
 typedef struct {
@@ -3584,15 +4050,23 @@ static int copy_audio(zvell_stream *s, FILE *out)
 {
     uint8_t packet[MAX_PACKET];
     while (s->position < s->info.frames) {
-        if (fread(packet, 1, 4, s->file) != 4)
-            return 0;
-        unsigned header = get32(packet), n = header & 65535, bytes = header >> 16;
-        if (!valid_packet(s, s->position, n, bytes) ||
-            fread(packet + 4, 1, bytes, s->file) != bytes ||
-            get32(packet + bytes) != packet_crc(s->position, packet, bytes) ||
-            fwrite(packet, 1, bytes + 4, out) != bytes + 4)
-            return 0;
-        s->position += n;
+        unsigned frames = 0;
+        for (unsigned part = 0; part < packets_per_block(&s->info); ++part) {
+            if (fread(packet, 1, 4, s->file) != 4)
+                return 0;
+            unsigned header = get32(packet), n = header & 65535, bytes = header >> 16;
+            packet_info p = packet_at(s, s->position, part);
+            if (!valid_packet(s, p, s->position, frames, n, bytes) ||
+                fread(packet + 4, 1, bytes, s->file) != bytes ||
+                get32(packet + bytes) != packet_crc(p.offset, packet, bytes))
+                return 0;
+            if (s->version != VERSION)
+                put32(packet + bytes, packet_crc(V2_STRIDE * s->position + part, packet, bytes));
+            if (fwrite(packet, 1, bytes + 4, out) != bytes + 4)
+                return 0;
+            frames = n;
+        }
+        s->position += frames;
     }
     return fgetc(s->file) == EOF && !ferror(s->file) && fflush(out) == 0;
 }
@@ -3606,58 +4080,68 @@ int zvell_set_tag(FILE *input, FILE *output, const char *name, const char *value
         return 0;
     zvell_info info;
     zvell_stream *s = zvell_decoder(input, &info);
-    unsigned offset, size;
+    uint64_t offsets[ZVELL_MAX_BLOCKS];
     int ok = 0;
+    uint8_t *old = NULL;
     tag_edit edit = {.name = name, .value = value};
-    if (!s || !comments(&info, &offset, &size, value != NULL))
-        goto done;
-    if (!size && !value) {
-        ok = fwrite(header, 1, HEADER, output) == HEADER &&
-             (!info.metadata_size || fwrite(info.metadata, 1, info.metadata_size, output) == info.metadata_size) &&
-             copy_audio(s, output);
-        goto done;
-    }
-    /* Enough for the original block and at most one new field. */
+    int count = s ? comment_offsets(&info, offsets, value != NULL) : -1;
     unsigned extra = value ? (unsigned)(5 + strlen(name) + strlen(value)) : 0;
-    if (extra > 0xffffff - 8)
+    if (count < 0 || extra > 0xffffff - 8 || fseek(output, HEADER, SEEK_SET))
         goto done;
-    edit.block = malloc((size ? size : 12) + extra);
-    if (!edit.block)
+    uint64_t pos = 0, total = info.metadata_size;
+    uint32_t sum = 0;
+    /* Replace the first match and remove later ones across block boundaries.
+       Keep the vendors and block order for byte-exact FLAC reconstruction. */
+    if (!count && value)
+        offsets[count++] = info.metadata_size;
+    for (int i = 0; i < count; ++i) {
+        uint64_t offset = offsets[i];
+        unsigned size = 0;
+        if (offset != info.metadata_size && !(old = read_comment(&info, offset, &size)))
+            goto done;
+        edit.block = malloc((size ? size : 12) + extra);
+        if (!edit.block)
+            goto done;
+        unsigned prefix = size ? 8 + get32(old + 4) : 8;
+        if (size)
+            memcpy(edit.block, old, prefix);
+        else
+            memset(edit.block, 0, prefix);
+        edit.length = prefix + 4;
+        edit.count = 0;
+        if (size && !walk_tags(old, size, replace_tag, &edit))
+            goto done;
+        if (edit.value && i + 1 == count)
+            append_tag(&edit, name, value);
+        unsigned length = edit.length - 4;
+        total = total - size + edit.length;
+        if (length > 0xffffff || total > ZVELL_MAX_METADATA)
+            goto done;
+        edit.block[0] = 132;
+        edit.block[1] = (uint8_t)(length >> 16);
+        edit.block[2] = (uint8_t)(length >> 8);
+        edit.block[3] = (uint8_t)length;
+        put32(edit.block + prefix, edit.count);
+        if (!transfer_metadata(&info, pos, offset - pos, output, &sum) ||
+            fwrite(edit.block, 1, edit.length, output) != edit.length)
+            goto done;
+        sum = crc(sum, edit.block, edit.length);
+        pos = offset + size;
+        free(old);
+        old = NULL;
+        free(edit.block);
+        edit.block = NULL;
+    }
+    if (!transfer_metadata(&info, pos, info.metadata_size - pos, output, &sum))
         goto done;
-    const uint8_t *old = size ? info.metadata + offset : NULL;
-    unsigned prefix = size ? 8 + get32(old + 4) : 8;
-    if (size)
-        memcpy(edit.block, old, prefix);
-    else
-        memset(edit.block, 0, prefix);
-    edit.length = prefix + 4;
-    if (size && !walk_tags(old, size, replace_tag, &edit))
-        goto done;
-    if (edit.value)
-        append_tag(&edit, name, value);
-    unsigned length = edit.length - 4;
-    unsigned total = info.metadata_size - size + edit.length;
-    if (length > 0xffffff || total > ZVELL_MAX_METADATA)
-        goto done;
-    edit.block[0] = 132;
-    edit.block[1] = (uint8_t)(length >> 16);
-    edit.block[2] = (uint8_t)(length >> 8);
-    edit.block[3] = (uint8_t)length;
-    put32(edit.block + prefix, edit.count);
-    put32(header + 20, total);
-    unsigned tail = info.metadata_size - offset - size;
-    uint32_t sum = crc(UINT32_MAX, header, 24);
-    sum = crc(sum, info.metadata, offset);
-    sum = crc(sum, edit.block, edit.length);
-    if (tail)
-        sum = crc(sum, old + size, tail);
+    header[4] = VERSION;
+    set_lengths(header, info.frames, total);
+    /* The final length is known only after removing all matching fields. */
+    sum ^= advance_crc(crc(UINT32_MAX, header, 24), total);
     put32(header + 24, ~sum);
-    ok = fwrite(header, 1, HEADER, output) == HEADER &&
-         (!offset || fwrite(info.metadata, 1, offset, output) == offset) &&
-         fwrite(edit.block, 1, edit.length, output) == edit.length &&
-         (!tail || fwrite(old + size, 1, tail, output) == tail) &&
-         copy_audio(s, output);
+    ok = copy_audio(s, output) && write_header(output, header);
 done:
+    free(old);
     free(edit.block);
     zvell_free(s);
     return ok;

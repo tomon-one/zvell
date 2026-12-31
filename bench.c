@@ -6,14 +6,14 @@
 #include <string.h>
 #include <time.h>
 
-static int32_t pcm[2 * ZVELL_BLOCK];
+static int32_t pcm[ZVELL_MAX_CHANNELS * ZVELL_BLOCK];
 static int emit, failed;
 static volatile uint32_t last_sample;
 
-static void output(unsigned n)
+static void output(unsigned samples)
 {
-    last_sample = (uint32_t)pcm[2 * n - 1];
-    if (emit && fwrite(pcm, sizeof *pcm, 2 * n, stdout) != 2 * n)
+    last_sample = (uint32_t)pcm[samples - 1];
+    if (emit && fwrite(pcm, sizeof *pcm, samples, stdout) != samples)
         failed = 1;
 }
 
@@ -22,18 +22,26 @@ static FLAC__StreamDecoderWriteStatus copy_pcm(const FLAC__StreamDecoder *decode
 {
     (void)decoder;
     (void)user;
-    unsigned n = frame->header.blocksize;
-    if (frame->header.channels != 2 || !n || n > 65536)
+    unsigned n = frame->header.blocksize, channels = frame->header.channels;
+    if (!channels || channels > ZVELL_MAX_CHANNELS || !n || n > 65536)
         return FLAC__STREAM_DECODER_WRITE_STATUS_ABORT;
     for (unsigned start = 0; start < n; start += ZVELL_BLOCK) {
         unsigned count = n - start;
         if (count > ZVELL_BLOCK)
             count = ZVELL_BLOCK;
-        for (unsigned i = 0; i < count; ++i) {
-            pcm[2 * i] = samples[0][start + i];
-            pcm[2 * i + 1] = samples[1][start + i];
+        if (channels == 1) {
+            memcpy(pcm, samples[0] + start, count * sizeof *pcm);
+        } else if (channels == 2) {
+            for (unsigned i = 0; i < count; ++i) {
+                pcm[2 * i] = samples[0][start + i];
+                pcm[2 * i + 1] = samples[1][start + i];
+            }
+        } else {
+            for (unsigned i = 0; i < count; ++i)
+                for (unsigned c = 0; c < channels; ++c)
+                    pcm[channels * i + c] = samples[c][start + i];
         }
-        output(count);
+        output(channels * count);
     }
     return FLAC__STREAM_DECODER_WRITE_STATUS_CONTINUE;
 }
@@ -69,8 +77,23 @@ static int read_file(const char *path)
         return 0;
     }
     int n;
-    while ((n = zvell_read(s, pcm, ZVELL_BLOCK)) > 0)
-        output((unsigned)n);
+    if (zvell_is_float(s)) {
+        unsigned step = info.bits / 8;
+        uint8_t *words = malloc(info.channels * ZVELL_BLOCK * step);
+        n = -1;
+        if (words) {
+            while ((n = zvell_read_float(s, words, ZVELL_BLOCK)) > 0) {
+                unsigned samples = info.channels * (unsigned)n;
+                last_sample = words[samples * step - 1];
+                if (emit && fwrite(words, step, samples, stdout) != samples)
+                    failed = 1;
+            }
+            free(words);
+        }
+    } else {
+        while ((n = zvell_read(s, pcm, ZVELL_BLOCK)) > 0)
+            output(info.channels * (unsigned)n);
+    }
     zvell_free(s);
     fclose(file);
     return !n && !failed;
